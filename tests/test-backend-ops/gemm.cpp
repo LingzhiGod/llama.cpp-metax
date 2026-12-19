@@ -1006,6 +1006,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_prec_src1_bf16(type_a,  64,  32, 256, {2, 3}, {2, 1}));
     }
 
+    // K-quant prefill must preserve the requested activation range.
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat_prec_src1_bf16(type_a, 67, 5, 256));
+    }
+
     // src1 precision: same shapes with GGML_PREC_F32, which the backends must not round down to F16 or TF32
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a,  64,   1, 256));

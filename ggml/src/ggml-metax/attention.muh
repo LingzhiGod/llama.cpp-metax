@@ -1,0 +1,241 @@
+#pragma once
+
+#include <cstring>
+
+static bool mx_cache_type(ggml_type type) {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0;
+}
+
+static bool metax_supports_attention(const ggml_tensor * op) {
+    const auto * a = op->src[0];
+    const auto * b = op->src[1];
+    if (op->op == GGML_OP_SET_ROWS) {
+        return (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16) &&
+               (b->type == GGML_TYPE_I32 || b->type == GGML_TYPE_I64) &&
+               mx_cache_type(op->type) && ggml_is_contiguous_rows(a) && ggml_is_contiguous_rows(op) &&
+               a->ne[0] % ggml_blck_size(op->type) == 0;
+    }
+    if (op->op != GGML_OP_FLASH_ATTN_EXT || op->src[6] || op->src[7]) {
+        return false;
+    }
+
+    const auto * v    = op->src[2];
+    const auto * mask = op->src[3];
+    const auto * sinks = op->src[4];
+    const auto * rows  = op->src[5];
+    return a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && mx_cache_type(b->type) && mx_cache_type(v->type) &&
+           ggml_is_contiguous_rows(a) && ggml_is_contiguous_rows(b) && ggml_is_contiguous_rows(v) &&
+           a->ne[0] == b->ne[0] && a->ne[0] <= 256 && v->ne[0] <= 256 && b->ne[1] == v->ne[1] &&
+           b->ne[3] > 0 && v->ne[3] > 0 && a->ne[3]%b->ne[3] == 0 && a->ne[3]%v->ne[3] == 0 &&
+           (!rows || (rows->type == GGML_TYPE_I32 && rows->ne[1] == a->ne[3])) &&
+           (!sinks || (sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks) && sinks->ne[0] == a->ne[2])) &&
+           b->ne[2] > 0 && v->ne[2] > 0 && a->ne[2] % b->ne[2] == 0 && a->ne[2] % v->ne[2] == 0 &&
+           (!mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= (rows ? rows->ne[0] : b->ne[1]) && mask->ne[1] >= a->ne[1]));
+}
+
+// A thread writes one complete 32-element block, including its FP16 scale.
+static __device__ void mx_quantize_cache(const char * src, ggml_type type, int64_t start, char * dst, bool q8) {
+    float peak = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float x = mx_load(src, type, start + i);
+        if (fabsf(x) > fabsf(peak)) {
+            peak = x;
+        }
+    }
+    const float scale = q8 ? fabsf(peak) / 127.0f : peak / -8.0f;
+    const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+    *reinterpret_cast<uint16_t *>(dst) = mx_float_to_half(scale);
+    if (q8) {
+        for (int i = 0; i < 32; ++i) {
+            reinterpret_cast<int8_t *>(dst + 2)[i] = int8_t(roundf(mx_load(src, type, start + i) * inv));
+        }
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            const float x0 = mx_load(src, type, start + i)      * inv;
+            const float x1 = mx_load(src, type, start + i + 16) * inv;
+            const int lo = int(x0 + 8.5f);
+            const int hi = int(x1 + 8.5f);
+            reinterpret_cast<uint8_t *>(dst + 2)[i] = (lo > 15 ? 15 : lo) | ((hi > 15 ? 15 : hi) << 4);
+        }
+    }
+}
+
+static __global__ void mx_set_rows(mx_tensor src, mx_tensor idx, mx_tensor dst) {
+    int64_t i1 = blockIdx.x, i2 = 0, i3 = 0;
+    const char * id = idx.data;
+    if (i1 >= src.ne[1]) {
+        i2 = (blockIdx.x / src.ne[1]) % src.ne[2];
+        i3 = blockIdx.x / (src.ne[1] * src.ne[2]);
+        i1 %= src.ne[1];
+        id += (i2 % idx.ne[1])*idx.nb[1] + (i3 % idx.ne[2])*idx.nb[2];
+    }
+    id += i1*idx.nb[0];
+    const int64_t row = idx.type == GGML_TYPE_I64 ? *reinterpret_cast<const int64_t *>(id) : *reinterpret_cast<const int32_t *>(id);
+    if (row < 0 || row >= dst.ne[1]) {
+        return;
+    }
+    const char * in  = src.data + i1  * src.nb[1] + i2 * src.nb[2] + i3 * src.nb[3];
+    char *       out = dst.data + row * dst.nb[1] + i2 * dst.nb[2] + i3 * dst.nb[3];
+    if (dst.type == GGML_TYPE_Q8_0) {
+        // Each group of QK8_0 lanes writes a block and shares its scale.
+        for (int64_t i = threadIdx.x; i < src.ne[0]; i += blockDim.x) {
+            const float x = mx_load(in, src.type, i);
+            float peak = fabsf(x);
+            #pragma unroll
+            for (int d = QK8_0/2; d; d >>= 1) {
+                peak = fmaxf(peak, __shfl_xor_sync(~0ULL, peak, d, QK8_0));
+            }
+            const float scale = peak/127.0f;
+            block_q8_0 & block = reinterpret_cast<block_q8_0 *>(out)[i/QK8_0];
+            if (i%QK8_0 == 0) {
+                block.d = mx_float_to_half(scale);
+            }
+            block.qs[i%QK8_0] = int8_t(roundf(x*(scale == 0.0f ? 0.0f : 1.0f/scale)));
+        }
+    } else if (dst.type == GGML_TYPE_Q4_0) {
+        for (int64_t i = threadIdx.x; i < src.ne[0]/32; i += blockDim.x) {
+            mx_quantize_cache(in, src.type, i*32, out + i*dst.nb[0], false);
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < src.ne[0]; i += blockDim.x) {
+            const float x = mx_load(in, src.type, i);
+            if (dst.type == GGML_TYPE_F32) {
+                reinterpret_cast<float *>(out)[i] = x;
+            } else {
+                reinterpret_cast<uint16_t *>(out)[i] = mx_float_to_half(x);
+            }
+        }
+    }
+}
+
+// One block per query and head. Accumulate a tile of keys at a time with online softmax.
+template<int threads>
+static __global__ void mx_flash_attn(mx_tensor q, mx_tensor k, mx_tensor v, mx_tensor mask, mx_tensor sinks,
+                                     mx_tensor rows, mx_tensor dst, float scale, float max_bias, float softcap) {
+    constexpr int tile = 32;
+    constexpr int lanes = threads / tile;
+    const int tid = threadIdx.x;
+    const int64_t token = blockIdx.x % q.ne[1];
+    const int64_t head  = (blockIdx.x / q.ne[1]) % q.ne[2];
+    const int64_t batch = blockIdx.x / (q.ne[1] * q.ne[2]);
+
+    const char * query = q.data + token*q.nb[1] + head*q.nb[2] + batch*q.nb[3];
+    const char * keys  = k.data + (head/(q.ne[2]/k.ne[2]))*k.nb[2] + (batch/(q.ne[3]/k.ne[3]))*k.nb[3];
+    const char * vals  = v.data + (head/(q.ne[2]/v.ne[2]))*v.nb[2] + (batch/(q.ne[3]/v.ne[3]))*v.nb[3];
+    const char * bias  = mask.data ? mask.data + token*mask.nb[1] + (head%mask.ne[2])*mask.nb[2] + (batch%mask.ne[3])*mask.nb[3] : nullptr;
+    const int64_t nk = rows.data ? rows.ne[0] : k.ne[1];
+
+    float slope = 1.0f;
+    if (max_bias > 0.0f) {
+        int64_t n = 1;
+        while (n*2 <= q.ne[2]) {
+            n *= 2;
+        }
+        slope = exp2f(-max_bias * (head < n ? head + 1.0f : head - n + 0.5f) / n);
+    }
+
+    __shared__ float query_vec[threads];
+    __shared__ float dots[threads];
+    __shared__ float weights[tile];
+    __shared__ int64_t indices[tile];
+    __shared__ float peak, carry, norm;
+    if (tid < q.ne[0]) {
+        query_vec[tid] = mx_load(query, q.type, tid);
+    }
+    if (tid == 0) {
+        peak = sinks.data ? mx_load(sinks.data, sinks.type, head) : -INFINITY;
+        norm = peak == -INFINITY ? 0.0f : 1.0f;
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+    for (int64_t base = 0; base < nk; base += tile) {
+        const int slot = tid / lanes;
+        const int64_t col = base + slot;
+        int64_t row = col < nk ? col : -1;
+        if (row >= 0 && rows.data) {
+            row = *reinterpret_cast<const int32_t *>(rows.data + batch*rows.nb[1] + col*rows.nb[0]);
+        }
+        const float mv = row >= 0 && bias ? mx_load(bias, mask.type, col) : 0.0f;
+        if (mv == -INFINITY || row >= k.ne[1]) {
+            row = -1;
+        }
+        float dot = 0.0f;
+        if (row >= 0) {
+            const char * key = keys + row*k.nb[1];
+            for (int i = tid % lanes; i < q.ne[0]; i += lanes) {
+                dot += query_vec[i] * mx_load(key, k.type, i);
+            }
+        }
+        dots[tid] = dot;
+        __syncthreads();
+
+        if (tid % lanes == 0) {
+            for (int i = 1; i < lanes; ++i) {
+                dot += dots[tid + i];
+            }
+            dot *= scale;
+            if (softcap != 0.0f) {
+                dot = softcap * tanhf(dot / softcap);
+            }
+            indices[slot] = row;
+            weights[slot] = row < 0 ? -INFINITY : dot + slope*mv;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            const float prev = peak;
+            for (int i = 0; i < tile; ++i) {
+                peak = fmaxf(peak, weights[i]);
+            }
+            carry = peak > prev ? expf(prev - peak) : 1.0f;
+        }
+        __syncthreads();
+        if (tid < tile) {
+            weights[tid] = indices[tid] < 0 ? 0.0f : expf(weights[tid] - peak);
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            norm *= carry;
+            for (int i = 0; i < tile; ++i) {
+                norm += weights[i];
+            }
+        }
+        if (tid < v.ne[0]) {
+            acc *= carry;
+            for (int i = 0; i < tile; ++i) {
+                if (indices[i] >= 0) {
+                    acc += weights[i] * mx_load(vals + indices[i]*v.nb[1], v.type, tid);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < v.ne[0]) {
+        char * out = dst.data + head*dst.nb[1] + token*dst.nb[2] + batch*dst.nb[3];
+        reinterpret_cast<float *>(out)[tid] = norm > 0.0f ? acc / norm : 0.0f;
+    }
+}
+
+template<int threads>
+static void mx_launch_flash_attn(const ggml_tensor * op, mcStream_t stream) {
+    float params[3];
+    std::memcpy(params, op->op_params, sizeof(params));
+    mx_flash_attn<threads><<<ggml_nrows(op), threads, 0, stream>>>(
+            mx_desc(op->src[0]), mx_desc(op->src[1]), mx_desc(op->src[2]), mx_desc(op->src[3]),
+            mx_desc(op->src[4]), mx_desc(op->src[5]), mx_desc(op), params[0], params[1], params[2]);
+}
+
+static void metax_launch_attention(const ggml_tensor * op, mcStream_t stream) {
+    if (op->op == GGML_OP_SET_ROWS) {
+        if (ggml_nrows(op->src[0]) > 0) {
+            mx_set_rows<<<ggml_nrows(op->src[0]), 128, 0, stream>>>(mx_desc(op->src[0]), mx_desc(op->src[1]), mx_desc(op));
+        }
+    } else if (op->src[0]->ne[0] <= 128 && op->src[2]->ne[0] <= 128) {
+        mx_launch_flash_attn<128>(op, stream);
+    } else {
+        mx_launch_flash_attn<256>(op, stream);
+    }
+}

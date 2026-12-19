@@ -198,6 +198,7 @@ option(GGML_LLAMAFILE                       "ggml: use LLAMAFILE"               
 
 option(GGML_CUDA                            "ggml: use CUDA"                                  OFF)
 set   (GGML_CUDA_CCCL_VERSION "" CACHE STRING "ggml: CCCL git tag to fetch, empty to use the version bundled with the installed CUDA Toolkit")
+option(GGML_METAX                           "ggml: use MetaX MACA"                           OFF)
 option(GGML_MUSA                            "ggml: use MUSA"                                  OFF)
 option(GGML_CUDA_FORCE_MMQ                  "ggml: use mmq kernels instead of cuBLAS"         OFF)
 option(GGML_CUDA_FORCE_CUBLAS               "ggml: always use cuBLAS instead of mmq kernels"  OFF)
@@ -342,6 +343,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-cuda.h
     include/ggml-opt.h
     include/ggml-metal.h
+    include/ggml-metax.h
     include/ggml-rpc.h
     include/ggml-virtgpu.h
     include/ggml-sycl.h

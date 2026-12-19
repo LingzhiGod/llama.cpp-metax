@@ -1621,6 +1621,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // GQA with a packed KV cache, including an incomplete query tile.
+    for (int nb : {1, 5}) {
+        for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 256, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, true));
+        }
+    }
+
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
