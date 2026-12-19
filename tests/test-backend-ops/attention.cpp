@@ -1628,6 +1628,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // Single-query GQA with partial and fully masked KV tiles.
+    for (int kv : {33, 113, 2049}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32,
+                                                       GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, false, 0, 0, 8));
+    }
+
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned

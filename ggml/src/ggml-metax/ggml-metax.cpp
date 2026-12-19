@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -43,38 +44,94 @@ static mcStream_t stream_of(ggml_backend_t backend) {
     return static_cast<mx_context *>(backend->context)->stream;
 }
 
+struct mx_staging {
+    static constexpr size_t limit = 4*1024*1024;
+    char * pinned = nullptr;
+    std::vector<char> fallback;
+    bool attempted = false;
+
+    char * get(size_t bytes) {
+        if (!attempted && bytes >= 64*1024) {
+            attempted = true;
+            if (mcMallocHost(reinterpret_cast<void **>(&pinned), 2*limit, mcMallocHostPortable) != mcSuccess) {
+                mcGetLastError();
+                pinned = nullptr;
+            }
+        }
+        if (pinned) {
+            return pinned;
+        }
+        if (fallback.size() < bytes) {
+            fallback.resize(bytes);
+        }
+        return fallback.data();
+    }
+
+    ~mx_staging() {
+        if (pinned) {
+            mcFreeHost(pinned);
+        }
+    }
+};
+
 // MACA can silently fail to pin read-only file mappings. Stage uploads through
 // writable pages and pack the strided slices of tensor-parallel weights here.
 static void mx_upload(ggml_backend_buffer_t buf, ggml_tensor * t, const void * data, size_t offset, size_t width,
                       size_t rows, size_t dst_pitch, size_t src_pitch) {
     select_device(buf->buft->device);
-    constexpr size_t limit = 4*1024*1024;
-    thread_local std::vector<char> staging;
+    constexpr size_t limit = mx_staging::limit;
+    thread_local mx_staging host;
+    bool pending = false;
+    unsigned slot = 0;
     char * dst = static_cast<char *>(t->data) + offset;
     const char * src = static_cast<const char *>(data);
     for (size_t col = 0; col < width; col += limit) {
         const size_t bytes = std::min(limit, width - col);
         const size_t chunk = std::min(rows, limit/bytes);
-        if (staging.size() < chunk*bytes) {
-            staging.resize(chunk*bytes);
-        }
+        char * base = host.get(chunk*bytes);
         for (size_t row = 0; row < rows; row += chunk) {
             const size_t n = std::min(chunk, rows - row);
+            char * staging = base + slot*limit;
             for (size_t i = 0; i < n; ++i) {
-                std::memcpy(staging.data() + i*bytes, src + (row+i)*src_pitch + col, bytes);
+                std::memcpy(staging + i*bytes, src + (row+i)*src_pitch + col, bytes);
             }
             char * out = dst + row*dst_pitch + col;
-            if (n == 1 || dst_pitch == bytes) {
-                MX_CHECK(mcMemcpy(out, staging.data(), n*bytes, mcMemcpyHostToDevice));
+            // Fill the next slot on the CPU while the previous transfer is in flight.
+            if (pending) {
+                MX_CHECK(mcStreamSynchronize(nullptr));
+                pending = false;
+            }
+            if (host.pinned && (width > limit || rows > chunk) && (n == 1 || dst_pitch == bytes)) {
+                MX_CHECK(mcMemcpyAsync(out, staging, n*bytes, mcMemcpyHostToDevice, nullptr));
+                pending = true;
+                slot ^= 1;
+            } else if (n == 1 || dst_pitch == bytes) {
+                MX_CHECK(mcMemcpy(out, staging, n*bytes, mcMemcpyHostToDevice));
             } else {
-                MX_CHECK(mcMemcpy2D(out, dst_pitch, staging.data(), bytes, bytes, n, mcMemcpyHostToDevice));
+                MX_CHECK(mcMemcpy2D(out, dst_pitch, staging, bytes, bytes, n, mcMemcpyHostToDevice));
             }
         }
     }
+    if (pending) {
+        MX_CHECK(mcStreamSynchronize(nullptr));
+    }
+}
+
+// Overlap the one-time mcBLAS initialization with the first weight upload.
+static void mx_preload_blas(int id) {
+    static const auto warmup = std::async(std::launch::async | std::launch::deferred, [id]() {
+        mcblasHandle_t handle = nullptr;
+        if (mcSetDevice(id) == mcSuccess && mcblasCreate(&handle) == MCBLAS_STATUS_SUCCESS) {
+            mcblasDestroy(handle);
+        }
+    });
 }
 
 static ggml_backend_buffer_t mx_alloc(ggml_backend_buffer_type_t buft, size_t size) {
     select_device(buft->device);
+    if (size >= 1024*1024) {
+        mx_preload_blas(device(buft->device)->id);
+    }
     void * ptr = nullptr;
     const mcError_t rc = mcMalloc(&ptr, size);
     if (rc != mcSuccess) {
@@ -136,13 +193,21 @@ static ggml_status mx_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             return GGML_STATUS_FAILED;
         }
         bool done = false;
-        if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) {
+        if (node->op == GGML_OP_RMS_NORM && ggml_nrows(node) <= 64 &&
+            ggml_can_fuse(graph, i, {GGML_OP_RMS_NORM, GGML_OP_MUL}) &&
+            metax_rms_mul(node, ggml_graph_node(graph, i+1), ctx.stream)) {
+            ++i;
+            done = true;
+        } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) {
             done = ctx.silu(node);
         } else if (node->op == GGML_OP_MUL_MAT) {
             done = mx_gemm(ctx, node);
-#ifdef GGML_METAX_FLASH_ATTN
         } else if (node->op == GGML_OP_FLASH_ATTN_EXT && ctx.scratch) {
-            done = mx_flash_official(node, ctx.stream, ctx.scratch, ctx.scratch_size);
+            done = mx_decode_q8(node, ctx.stream, ctx.scratch, ctx.scratch_size);
+#ifdef GGML_METAX_FLASH_ATTN
+            if (!done) {
+                done = mx_flash_official(node, ctx.stream, ctx.scratch, ctx.scratch_size);
+            }
 #endif
         } else {
             done = mx_blas_op(ctx.blas, node);
@@ -186,6 +251,24 @@ static ggml_backend_t mx_init(ggml_backend_dev_t dev, const char *) {
 }
 
 #ifdef GGML_METAX_MCCL
+struct mx_mccl_api : mx_library {
+    mx_mccl_api() : mx_library("libmccl.so") {}
+
+    MX_SYMBOL(mcclCommInitAll);
+    MX_SYMBOL(mcclGetErrorString);
+    MX_SYMBOL(mcclGetUniqueId);
+    MX_SYMBOL(mcclCommInitRank);
+    MX_SYMBOL(mcclCommDestroy);
+    MX_SYMBOL(mcclGroupStart);
+    MX_SYMBOL(mcclAllReduce);
+    MX_SYMBOL(mcclGroupEnd);
+};
+
+static const mx_mccl_api & mx_mccl() {
+    static const mx_mccl_api api;
+    return api;
+}
+
 struct mx_comm {
     std::vector<ggml_backend_t> backends;
     std::vector<mcclComm_t> ranks;
@@ -199,10 +282,13 @@ static void * mx_comm_init(ggml_backend_t * backends, size_t n) {
         }
         ids.push_back(device(backends[i]->device)->id);
     }
+    if (!mx_mccl().available) {
+        return nullptr;
+    }
     std::vector<mcclComm_t> ranks(n);
-    const mcclResult_t rc = mcclCommInitAll(ranks.data(), int(n), ids.data());
+    const mcclResult_t rc = mx_mccl().mcclCommInitAll(ranks.data(), int(n), ids.data());
     if (rc != mcclSuccess) {
-        GGML_LOG_WARN("MetaX: MCCL initialization failed: %s, using generic reduction\n", mcclGetErrorString(rc));
+        GGML_LOG_WARN("MetaX: MCCL initialization failed: %s, using generic reduction\n", mx_mccl().mcclGetErrorString(rc));
         return nullptr;
     }
     GGML_LOG_INFO("MetaX: MCCL tensor parallelism across %zu devices\n", n);
@@ -212,8 +298,11 @@ static void * mx_comm_init(ggml_backend_t * backends, size_t n) {
 static void * mx_comm_init_rank(ggml_backend_t backend, int rank, int world_size,
         ggml_backend_comm_bootstrap_callback bootstrap, void * data) {
     select_device(backend->device);
+    if (!mx_mccl().available) {
+        return nullptr;
+    }
     mcclUniqueId id = {};
-    if (rank == 0 && mcclGetUniqueId(&id) != mcclSuccess) {
+    if (rank == 0 && mx_mccl().mcclGetUniqueId(&id) != mcclSuccess) {
         return nullptr;
     }
     std::vector<mcclUniqueId> ids(world_size);
@@ -221,7 +310,7 @@ static void * mx_comm_init_rank(ggml_backend_t backend, int rank, int world_size
         return nullptr;
     }
     mcclComm_t comm;
-    if (mcclCommInitRank(&comm, world_size, ids.front(), rank) != mcclSuccess) {
+    if (mx_mccl().mcclCommInitRank(&comm, world_size, ids.front(), rank) != mcclSuccess) {
         return nullptr;
     }
     return new mx_comm { { backend }, { comm } };
@@ -231,7 +320,7 @@ static void mx_comm_free(void * ctx) {
     auto * c = static_cast<mx_comm *>(ctx);
     for (size_t i = 0; i < c->ranks.size(); ++i) {
         ggml_backend_synchronize(c->backends[i]);
-        mcclCommDestroy(c->ranks[i]);
+        mx_mccl().mcclCommDestroy(c->ranks[i]);
     }
     delete c;
 }
@@ -252,21 +341,26 @@ static bool mx_allreduce(void * ctx, ggml_tensor ** tensors) {
             MX_CHECK(mcMemsetAsync(t->data, 0, ggml_nbytes(t), stream_of(c->backends[i])));
         }
     }
-    GGML_ASSERT(mcclGroupStart() == mcclSuccess);
+    GGML_ASSERT(mx_mccl().mcclGroupStart() == mcclSuccess);
     for (size_t i = 0; i < c->ranks.size(); ++i) {
         select_device(c->backends[i]->device);
         void * ptr = tensors[i]->data;
-        GGML_ASSERT(mcclAllReduce(ptr, ptr, count, mcclFloat, mcclSum, c->ranks[i], stream_of(c->backends[i])) == mcclSuccess);
+        GGML_ASSERT(mx_mccl().mcclAllReduce(ptr, ptr, count, mcclFloat, mcclSum, c->ranks[i], stream_of(c->backends[i])) == mcclSuccess);
     }
-    GGML_ASSERT(mcclGroupEnd() == mcclSuccess);
+    GGML_ASSERT(mx_mccl().mcclGroupEnd() == mcclSuccess);
     return true;
 }
 #endif
 
+#undef MX_SYMBOL
+
 static void * mx_proc(ggml_backend_reg_t, const char * name) {
 #ifdef GGML_METAX_MCCL
     if (strcmp(name, "ggml_backend_comm_init") == 0)             { return (void *) mx_comm_init; }
-    if (strcmp(name, "ggml_backend_comm_init_rank") == 0)        { return (void *) mx_comm_init_rank; }
+    // RPC negotiates its pairwise fallback before calling the rank initializer.
+    if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
+        return mx_mccl().available ? (void *) mx_comm_init_rank : nullptr;
+    }
     if (strcmp(name, "ggml_backend_comm_free") == 0)             { return (void *) mx_comm_free; }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) { return (void *) mx_allreduce; }
 #else

@@ -1,0 +1,164 @@
+#pragma once
+
+#include "common.muh"
+
+struct mx_q8_part {
+    float acc[128];
+    float peak;
+    float norm;
+};
+
+constexpr int mx_q8_tile = 32;
+constexpr int mx_q8_parts = 256;
+
+// Each block handles one query head and a small range of cache rows.
+static __global__ void mx_q8_split(mx_tensor q, mx_tensor k, mx_tensor v, mx_tensor mask,
+                                   mx_q8_part * parts, int ratio, float scale) {
+    constexpr int lanes = 8;
+    const int tid = threadIdx.x;
+    const int head = blockIdx.x;
+    const int kv_head = head/ratio;
+    const int base = blockIdx.y*mx_q8_tile;
+    const int slot = tid/lanes;
+    const int token = base + slot;
+    const int col = (tid%lanes)*(QK8_0/lanes);
+    const auto * query = reinterpret_cast<const float *>(q.data + head*q.nb[2]);
+    const char * keys = k.data + kv_head*k.nb[2];
+    const char * vals = v.data + kv_head*v.nb[2];
+    auto & part = parts[head*gridDim.y + blockIdx.y];
+
+    float bias = token < k.ne[1] ? 0.0f : -INFINITY;
+    if (mask.data && token < k.ne[1]) {
+        const auto * m = reinterpret_cast<const uint16_t *>(mask.data + (head%int(mask.ne[2]))*mask.nb[2]);
+        bias = mx_half_to_float(m[token]);
+    }
+    float dot = 0.0f;
+    if (bias != -INFINITY) {
+        const auto * key = reinterpret_cast<const block_q8_0 *>(keys + token*k.nb[1]);
+        #pragma unroll
+        for (int i = 0; i < 128/QK8_0; ++i) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < QK8_0/lanes; ++j) {
+                sum += query[i*QK8_0 + col + j]*key[i].qs[col+j];
+            }
+            dot += sum*mx_half_to_float(key[i].d);
+        }
+    }
+    #pragma unroll
+    for (int d = lanes/2; d; d >>= 1) {
+        dot += __shfl_xor_sync(~0ULL, dot, d, lanes);
+    }
+    __shared__ float scores[mx_q8_tile];
+    if (tid%lanes == 0) {
+        scores[slot] = dot*scale + bias;
+    }
+    __syncthreads();
+
+    if (tid < warpSize) {
+        const float s = scores[tid%mx_q8_tile];
+        float peak = s;
+        #pragma unroll
+        for (int d = mx_q8_tile/2; d; d >>= 1) {
+            peak = fmaxf(peak, __shfl_xor_sync(~0ULL, peak, d, mx_q8_tile));
+        }
+        const float w = s == -INFINITY ? 0.0f : expf(s - peak);
+        float norm = w;
+        #pragma unroll
+        for (int d = mx_q8_tile/2; d; d >>= 1) {
+            norm += __shfl_xor_sync(~0ULL, norm, d, mx_q8_tile);
+        }
+        if (tid < mx_q8_tile) {
+            scores[tid] = w;
+        }
+        if (tid == 0) {
+            part.peak = peak;
+            part.norm = norm;
+        }
+    }
+    __syncthreads();
+
+    // Two half-tiles read contiguous channels of V in parallel.
+    const int channel = tid%128;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < mx_q8_tile/2; ++i) {
+        const int r = i + (tid/128)*(mx_q8_tile/2);
+        if (scores[r] != 0.0f) {
+            const char * value = vals + (base+r)*v.nb[1];
+            acc += scores[r]*mx_load(value, GGML_TYPE_Q8_0, channel);
+        }
+    }
+    __shared__ float half_acc[128];
+    if (tid >= 128) {
+        half_acc[channel] = acc;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        part.acc[tid] = acc + half_acc[channel];
+    }
+}
+
+static __global__ void mx_q8_merge(const mx_q8_part * parts, int count, float * dst) {
+    const int tid = threadIdx.x;
+    const int lane = tid%warpSize;
+    parts += blockIdx.x*count;
+    float peak = -INFINITY;
+    for (int i = lane; i < count; i += warpSize) {
+        peak = fmaxf(peak, parts[i].peak);
+    }
+    #pragma unroll
+    for (int d = warpSize/2; d; d >>= 1) {
+        peak = fmaxf(peak, __shfl_xor_sync(~0ULL, peak, d));
+    }
+    __shared__ float weights[mx_q8_parts];
+    float norm = 0.0f;
+    for (int i = lane; i < count; i += warpSize) {
+        const float w = parts[i].norm > 0.0f ? expf(parts[i].peak - peak) : 0.0f;
+        norm += w*parts[i].norm;
+        if (tid < warpSize) {
+            weights[i] = w;
+        }
+    }
+    #pragma unroll
+    for (int d = warpSize/2; d; d >>= 1) {
+        norm += __shfl_xor_sync(~0ULL, norm, d);
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int i = 0; i < count; ++i) {
+        acc += weights[i]*parts[i].acc[tid];
+    }
+    dst[blockIdx.x*128 + tid] = norm > 0.0f ? acc/norm : 0.0f;
+}
+
+bool mx_decode_q8(const ggml_tensor * op, mcStream_t stream, void * scratch, size_t bytes) {
+    const auto * q = op->src[0];
+    const auto * k = op->src[1];
+    const auto * v = op->src[2];
+    const auto * mask = op->src[3];
+    if (!scratch || op->op != GGML_OP_FLASH_ATTN_EXT || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) ||
+        q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[1] != 1 || q->ne[3] != 1 ||
+        q->ne[2] <= 0 || q->ne[2] > 65535 || k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 ||
+        k->ne[0] != 128 || k->ne[1] <= 0 || k->ne[1] > mx_q8_parts*mx_q8_tile ||
+        k->ne[2] <= 0 || q->ne[2]%k->ne[2] != 0 || k->ne[3] != 1 || !ggml_are_same_shape(k, v) ||
+        !ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(k) || !ggml_is_contiguous_rows(v) ||
+        op->src[4] || op->src[5] || op->src[6] || op->src[7] ||
+        ggml_get_op_params_f32(op, 1) != 0.0f || ggml_get_op_params_f32(op, 2) != 0.0f ||
+        (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] < k->ne[1] || mask->ne[2] <= 0 ||
+                  q->ne[2]%mask->ne[2] != 0 || mask->nb[0] != sizeof(uint16_t)))) {
+        return false;
+    }
+    const int count = (k->ne[1] + mx_q8_tile-1)/mx_q8_tile;
+    const int heads = q->ne[2];
+    if (size_t(count)*heads > bytes/sizeof(mx_q8_part)) {
+        return false;
+    }
+    auto * parts = static_cast<mx_q8_part *>(scratch);
+    mx_q8_split<<<dim3(heads, count), 256, 0, stream>>>(mx_desc(q), mx_desc(k), mx_desc(v), mx_desc(mask),
+                                                        parts, heads/k->ne[2], ggml_get_op_params_f32(op, 0));
+    mx_q8_merge<<<heads, 128, 0, stream>>>(parts, count, static_cast<float *>(op->data));
+    return true;
+}

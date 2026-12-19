@@ -7,6 +7,45 @@
 
 #include <algorithm>
 #include <climits>
+#include <dlfcn.h>
+
+// Registering unused MACA device libraries slows down the first device query.
+// Keep the SDK handles alive until process exit, including pending stream work.
+struct mx_library {
+    void * handle;
+    bool available;
+
+    explicit mx_library(const char * soname) : handle(dlopen(soname, RTLD_NOW | RTLD_LOCAL)), available(handle != nullptr) {}
+
+    template<typename T> T resolve(const char * name) {
+        auto fn = handle ? reinterpret_cast<T>(dlsym(handle, name)) : nullptr;
+        available &= fn != nullptr;
+        return fn;
+    }
+};
+
+#define MX_SYMBOL(name) decltype(&::name) name = resolve<decltype(&::name)>(#name)
+
+struct mx_dnn_api : mx_library {
+    mx_dnn_api() : mx_library("libmcdnn.so") {}
+
+    MX_SYMBOL(mcdnnCreate);
+    MX_SYMBOL(mcdnnSetStream);
+    MX_SYMBOL(mcdnnCreateTensorDescriptor);
+    MX_SYMBOL(mcdnnCreateActivationDescriptor);
+    MX_SYMBOL(mcdnnSetActivationDescriptor);
+    MX_SYMBOL(mcdnnSetActivationDescriptorSwishBeta);
+    MX_SYMBOL(mcdnnSetTensor4dDescriptor);
+    MX_SYMBOL(mcdnnActivationForward);
+    MX_SYMBOL(mcdnnDestroyActivationDescriptor);
+    MX_SYMBOL(mcdnnDestroyTensorDescriptor);
+    MX_SYMBOL(mcdnnDestroy);
+};
+
+static const mx_dnn_api & mx_dnn() {
+    static const mx_dnn_api api;
+    return api;
+}
 
 struct mx_context {
     mcStream_t stream = nullptr;
@@ -22,28 +61,28 @@ struct mx_context {
 
     bool silu(const ggml_tensor * op) {
         const int64_t count = ggml_nelements(op);
-        if (count > INT_MAX || !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
+        if (!mx_dnn().available || count > INT_MAX || !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
             return false;
         }
         // Most models use fused SwiGLU. Create the activation descriptors only for standalone SiLU.
-        if (!dnn && (mcdnnCreate(&dnn) != MCDNN_STATUS_SUCCESS ||
-                     mcdnnSetStream(dnn, stream) != MCDNN_STATUS_SUCCESS ||
-                     mcdnnCreateTensorDescriptor(&tensor) != MCDNN_STATUS_SUCCESS ||
-                     mcdnnCreateActivationDescriptor(&swish) != MCDNN_STATUS_SUCCESS ||
-                     mcdnnSetActivationDescriptor(swish, MCDNN_ACTIVATION_SWISH, MCDNN_PROPAGATE_NAN, 0.0) != MCDNN_STATUS_SUCCESS ||
-                     mcdnnSetActivationDescriptorSwishBeta(swish, 1.0) != MCDNN_STATUS_SUCCESS)) {
+        if (!dnn && (mx_dnn().mcdnnCreate(&dnn) != MCDNN_STATUS_SUCCESS ||
+                     mx_dnn().mcdnnSetStream(dnn, stream) != MCDNN_STATUS_SUCCESS ||
+                     mx_dnn().mcdnnCreateTensorDescriptor(&tensor) != MCDNN_STATUS_SUCCESS ||
+                     mx_dnn().mcdnnCreateActivationDescriptor(&swish) != MCDNN_STATUS_SUCCESS ||
+                     mx_dnn().mcdnnSetActivationDescriptor(swish, MCDNN_ACTIVATION_SWISH, MCDNN_PROPAGATE_NAN, 0.0) != MCDNN_STATUS_SUCCESS ||
+                     mx_dnn().mcdnnSetActivationDescriptorSwishBeta(swish, 1.0) != MCDNN_STATUS_SUCCESS)) {
             free_dnn();
             return false;
         }
         const float one = 1.0f, zero = 0.0f;
-        return mcdnnSetTensor4dDescriptor(tensor, MCDNN_TENSOR_NCHW, MCDNN_DATA_FLOAT, 1, 1, 1, int(count)) == MCDNN_STATUS_SUCCESS &&
-               mcdnnActivationForward(dnn, swish, &one, tensor, op->src[0]->data, &zero, tensor, op->data) == MCDNN_STATUS_SUCCESS;
+        return mx_dnn().mcdnnSetTensor4dDescriptor(tensor, MCDNN_TENSOR_NCHW, MCDNN_DATA_FLOAT, 1, 1, 1, int(count)) == MCDNN_STATUS_SUCCESS &&
+               mx_dnn().mcdnnActivationForward(dnn, swish, &one, tensor, op->src[0]->data, &zero, tensor, op->data) == MCDNN_STATUS_SUCCESS;
     }
 
     void free_dnn() {
-        if (swish)  { mcdnnDestroyActivationDescriptor(swish); }
-        if (tensor) { mcdnnDestroyTensorDescriptor(tensor); }
-        if (dnn)    { mcdnnDestroy(dnn); }
+        if (swish)  { mx_dnn().mcdnnDestroyActivationDescriptor(swish); }
+        if (tensor) { mx_dnn().mcdnnDestroyTensorDescriptor(tensor); }
+        if (dnn)    { mx_dnn().mcdnnDestroy(dnn); }
         swish = nullptr;
         tensor = nullptr;
         dnn = nullptr;

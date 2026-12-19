@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 
 static bool mx_cache_type(ggml_type type) {
@@ -78,7 +79,7 @@ static __global__ void mx_set_rows(mx_tensor src, mx_tensor idx, mx_tensor dst) 
     char *       out = dst.data + row * dst.nb[1] + i2 * dst.nb[2] + i3 * dst.nb[3];
     if (dst.type == GGML_TYPE_Q8_0) {
         // Each group of QK8_0 lanes writes a block and shares its scale.
-        for (int64_t i = threadIdx.x; i < src.ne[0]; i += blockDim.x) {
+        for (int64_t i = blockIdx.y*blockDim.x + threadIdx.x; i < src.ne[0]; i += blockDim.x*gridDim.y) {
             const float x = mx_load(in, src.type, i);
             float peak = fabsf(x);
             #pragma unroll
@@ -231,7 +232,9 @@ static void mx_launch_flash_attn(const ggml_tensor * op, mcStream_t stream) {
 static void metax_launch_attention(const ggml_tensor * op, mcStream_t stream) {
     if (op->op == GGML_OP_SET_ROWS) {
         if (ggml_nrows(op->src[0]) > 0) {
-            mx_set_rows<<<ggml_nrows(op->src[0]), 128, 0, stream>>>(mx_desc(op->src[0]), mx_desc(op->src[1]), mx_desc(op));
+            const int64_t rows = ggml_nrows(op->src[0]);
+            const int tiles = op->type == GGML_TYPE_Q8_0 && rows <= 32 ? int(std::min<int64_t>(32, (op->ne[0]+127)/128)) : 1;
+            mx_set_rows<<<dim3(rows, tiles), 128, 0, stream>>>(mx_desc(op->src[0]), mx_desc(op->src[1]), mx_desc(op));
         }
     } else if (op->src[0]->ne[0] <= 128 && op->src[2]->ne[0] <= 128) {
         mx_launch_flash_attn<128>(op, stream);

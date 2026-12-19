@@ -1600,6 +1600,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 1, false, 512, 1, 256));
     }
 
+    // Long single-token projections, including the feed-forward down projection.
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int64_t k : {4096, 12288}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 37, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+
     // K-quant mat-vec with less superblocks per row than groups of threads, m = 70 leaves a partial last workgroup
     for (ggml_type type_a : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (int64_t k : {256, 512, 768}) {

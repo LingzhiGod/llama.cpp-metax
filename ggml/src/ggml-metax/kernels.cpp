@@ -1,5 +1,6 @@
 #include "common.muh"
 #include "attention.muh"
+#include "q8-decode.muh"
 
 static __device__ char * mx_row(mx_tensor t, int64_t row) {
     if (row < t.ne[1]) {
@@ -67,22 +68,91 @@ static __global__ void mx_matmul(mx_tensor a, mx_tensor b, mx_tensor dst, mx_ten
     }
 }
 
-template<ggml_type type>
-static __global__ void mx_matvec(const char * a, const float * b, float * dst, int k, size_t stride) {
-    const int row = blockIdx.x;
-    const int lane = threadIdx.x;
-    const char * x = a + row*stride;
+// A group of 32 lanes consumes one 256-weight superblock. Each lane reads
+// four packed bytes and the corresponding pair of four-element vectors.
+static __device__ float mx_dot_q4_k(const block_q4_K & x, const float * y, int lane) {
+    const int pair = lane/8;
+    const int i = (lane%8)*4;
+    uint4 header;
+    uint32_t qs;
+    __builtin_memcpy(&header, &x, sizeof(header));
+    __builtin_memcpy(&qs, x.qs + 32*pair + i, sizeof(qs));
+
+    // The high two bits of groups 4..7 are stored above the first four scales.
+    const int shift = 16*(pair%2);
+    const unsigned sc = (pair < 2 ? header.y : (header.w & 0x0f0f0f0fu) | ((header.y >> 2) & 0x30303030u)) >> shift;
+    const unsigned mn = (pair < 2 ? header.z : ((header.w >> 4) & 0x0f0f0f0fu) | ((header.z >> 2) & 0x30303030u)) >> shift;
+    const float d = mx_half_to_float(header.x);
+    const float m = mx_half_to_float(header.x >> 16);
+    const float4 lo = *reinterpret_cast<const float4 *>(y + 64*pair + i);
+    const float4 hi = *reinterpret_cast<const float4 *>(y + 64*pair + i + 32);
+    const float b0[] = { lo.x, lo.y, lo.z, lo.w };
+    const float b1[] = { hi.x, hi.y, hi.z, hi.w };
+    float s0 = 0.0f, s1 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s0 += (d*(sc & 63)*((qs >> (8*j)) & 15) - m*(mn & 63))*b0[j];
+        s1 += (d*((sc >> 8) & 63)*((qs >> (8*j + 4)) & 15) - m*((mn >> 8) & 63))*b1[j];
+    }
+    return s0 + s1;
+}
+
+static __device__ float mx_dot_q6_k(const block_q6_K & x, const float * y, int lane) {
+    const int half_block = lane/16;
+    const int i = (lane%16)*2;
+    const float d = mx_half_to_float(x.d);
+    uint16_t hi, lo0, lo1;
+    __builtin_memcpy(&hi,  x.qh + 32*half_block + i,      sizeof(hi));
+    __builtin_memcpy(&lo0, x.ql + 64*half_block + i,      sizeof(lo0));
+    __builtin_memcpy(&lo1, x.ql + 64*half_block + i + 32, sizeof(lo1));
     float sum = 0.0f;
-    #pragma unroll 8
-    for (int i = lane; i < k; i += warpSize) {
-        sum += mx_load(x, type, i)*b[i];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned lo = (j%2) ? lo1 : lo0;
+        const float scale = d*x.scales[8*half_block + 2*j + i/16];
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int ql = (lo >> (8*c + (j/2)*4)) & 15;
+            const int qh = (hi >> (8*c + 2*j)) & 3;
+            sum += scale*((ql | (qh << 4)) - 32)*y[128*half_block + 32*j + i + c];
+        }
+    }
+    return sum;
+}
+
+template<ggml_type type, int waves>
+static __global__ void mx_matvec(const char * a, const float * b, float * dst, int k, size_t stride) {
+    constexpr int lanes = QK_K/8;
+    const int tid = threadIdx.x;
+    const char * row = a + blockIdx.x*stride;
+    float sum = 0.0f;
+    #pragma unroll 2
+    for (int block = tid/lanes; block < k/QK_K; block += waves*warpSize/lanes) {
+        const float * y = b + block*QK_K;
+        if constexpr (type == GGML_TYPE_Q4_K) {
+            sum += mx_dot_q4_k(reinterpret_cast<const block_q4_K *>(row)[block], y, tid%lanes);
+        } else {
+            sum += mx_dot_q6_k(reinterpret_cast<const block_q6_K *>(row)[block], y, tid%lanes);
+        }
     }
     #pragma unroll
     for (int d = warpSize/2; d; d >>= 1) {
         sum += __shfl_down_sync(~0ULL, sum, d);
     }
-    if (lane == 0) {
-        dst[row] = sum;
+    if constexpr (waves > 1) {
+        __shared__ float partial[waves];
+        if (tid%warpSize == 0) {
+            partial[tid/warpSize] = sum;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            for (int i = 1; i < waves; ++i) {
+                sum += partial[i];
+            }
+        }
+    }
+    if (tid == 0) {
+        dst[blockIdx.x] = sum;
     }
 }
 
@@ -92,9 +162,15 @@ static void mx_launch_mm(mx_tensor a, mx_tensor b, mx_tensor dst, mx_tensor scal
     const int64_t blocks = (tiles + mx_waves-1)/mx_waves;
     const int block_size = mx_waves*wave_size;
     if constexpr (tile == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K)) {
-        if (!scales.data && tiles == dst.ne[0] && tiles < INT32_MAX && a.ne[0] < INT32_MAX - wave_size) {
-            mx_matvec<type><<<tiles, wave_size, 0, stream>>>(a.data, reinterpret_cast<const float *>(b.data),
-                    reinterpret_cast<float *>(dst.data), a.ne[0], a.nb[1]);
+        if (!scales.data && tiles == dst.ne[0] && tiles < INT32_MAX && a.ne[0] < INT32_MAX &&
+            a.ne[0]%QK_K == 0 && wave_size%32 == 0 && uintptr_t(b.data)%alignof(float4) == 0) {
+            const float * y = reinterpret_cast<const float *>(b.data);
+            float * out = reinterpret_cast<float *>(dst.data);
+            if (type == GGML_TYPE_Q6_K && a.ne[0] <= 1024) {
+                mx_matvec<type, 1><<<tiles, wave_size, 0, stream>>>(a.data, y, out, a.ne[0], a.nb[1]);
+            } else {
+                mx_matvec<type, 2><<<tiles, 2*wave_size, 0, stream>>>(a.data, y, out, a.ne[0], a.nb[1]);
+            }
             return;
         }
     }
@@ -147,6 +223,65 @@ static __global__ void mx_rms_norm(mx_tensor a, mx_tensor dst, float eps) {
     }
 }
 
+// Keep the unscaled values in registers across the row reduction.
+template<int threads, int items>
+static __global__ void mx_rms_mul(const float * x, const float * w, float * out, int cols, float eps) {
+    const int tid = threadIdx.x;
+    const int64_t base = int64_t(blockIdx.x)*cols;
+    float values[items];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const int j = tid + i*threads;
+        values[i] = j < cols ? x[base + j] : 0.0f;
+        sum += values[i]*values[i];
+    }
+    #pragma unroll
+    for (int d = warpSize/2; d; d >>= 1) {
+        sum += __shfl_down_sync(~0ULL, sum, d);
+    }
+    __shared__ float waves[threads/warpSize];
+    if (tid%warpSize == 0) {
+        waves[tid/warpSize] = sum;
+    }
+    __syncthreads();
+    sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < threads/warpSize; ++j) {
+        sum += waves[j];
+    }
+    const float scale = rsqrtf(sum/cols + eps);
+    #pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const int j = tid + i*threads;
+        if (j < cols) {
+            out[base + j] = values[i]*scale*w[j];
+        }
+    }
+}
+
+bool metax_rms_mul(const ggml_tensor * norm, const ggml_tensor * mul, mcStream_t stream) {
+    const ggml_tensor * weight = mul->src[1];
+    if (mul->src[0] != norm || !weight || weight->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        !ggml_is_vector(weight) || weight->ne[0] != norm->ne[0] || weight->data == mul->data ||
+        !ggml_is_contiguous(norm->src[0]) || !ggml_is_contiguous(weight) || !ggml_is_contiguous(mul) ||
+        norm->ne[0] > 4096) {
+        return false;
+    }
+    const float eps = ggml_get_op_params_f32(norm, 0);
+    const float * x = static_cast<const float *>(norm->src[0]->data);
+    const float * w = static_cast<const float *>(weight->data);
+    float * out = static_cast<float *>(mul->data);
+    const int cols = int(norm->ne[0]);
+    const int rows = int(ggml_nrows(norm));
+    if (cols <= 128) {
+        mx_rms_mul<128, 1><<<rows, 128, 0, stream>>>(x, w, out, cols, eps);
+    } else {
+        mx_rms_mul<512, 8><<<rows, 512, 0, stream>>>(x, w, out, cols, eps);
+    }
+    return true;
+}
+
 static __device__ void mx_store(char * row, ggml_type type, int64_t col, float x) {
     if (type == GGML_TYPE_F16) {
         reinterpret_cast<uint16_t *>(row)[col] = mx_float_to_half(x);
@@ -179,6 +314,14 @@ static __global__ void mx_rope(mx_tensor a, mx_tensor pos, mx_tensor freqs, mx_t
         const float xl = mx_load(x, a.type, l), xr = mx_load(x, a.type, r);
         mx_store(out, dst.type, l, xl*cs - xr*sn);
         mx_store(out, dst.type, r, xl*sn + xr*cs);
+    }
+}
+
+static __global__ void mx_swiglu(const float * gate, const float * up, float * dst, int64_t n) {
+    const int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float x = gate[i];
+        dst[i] = x/(1.0f + expf(-x))*up[i];
     }
 }
 
@@ -325,6 +468,13 @@ bool metax_supports_op(const ggml_tensor * op) {
 
 void metax_launch(const ggml_tensor * op, mcStream_t stream, int wave_size) {
     const mx_tensor a = mx_desc(op->src[0]), b = mx_desc(op->src[1]), dst = mx_desc(op);
+    if (op->op == GGML_OP_GLU && b.data && ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) &&
+        ggml_is_contiguous(op->src[1]) && ggml_are_same_shape(op, op->src[1])) {
+        const int64_t n = ggml_nelements(op);
+        mx_swiglu<<<(n + 255)/256, 256, 0, stream>>>(reinterpret_cast<const float *>(a.data),
+                reinterpret_cast<const float *>(b.data), reinterpret_cast<float *>(dst.data), n);
+        return;
+    }
     const int64_t rows = ggml_nrows(op);
     switch (op->op) {
         case GGML_OP_SET_ROWS:
